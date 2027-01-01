@@ -171,7 +171,6 @@ func (sp *servicePlugin) OnJobDelete(job *batch.Job) error {
 			return err
 		}
 	}
-	delete(job.Status.ControlledResources, "plugin-"+sp.Name())
 
 	if !sp.disableNetworkPolicy {
 		if err := sp.Clientset.KubeClients.NetworkingV1().NetworkPolicies(job.Namespace).Delete(context.TODO(), job.Name, metav1.DeleteOptions{}); err != nil {
@@ -181,6 +180,7 @@ func (sp *servicePlugin) OnJobDelete(job *batch.Job) error {
 			}
 		}
 	}
+	delete(job.Status.ControlledResources, "plugin-"+sp.Name())
 	return nil
 }
 
@@ -293,7 +293,7 @@ func (sp *servicePlugin) createNetworkPolicyIfNotExist(job *batch.Job) error {
 		}
 
 		if _, e := sp.Clientset.KubeClients.NetworkingV1().NetworkPolicies(job.Namespace).Create(context.TODO(), networkpolicy, metav1.CreateOptions{}); e != nil {
-			klog.V(3).Infof("Failed to create Service for Job <%s/%s>: %v", job.Namespace, job.Name, e)
+			klog.V(3).Infof("Failed to create NetworkPolicy for Job <%s/%s>: %v", job.Namespace, job.Name, e)
 			return e
 		}
 		job.Status.ControlledResources["plugin-"+sp.Name()] = sp.Name()
