@@ -201,17 +201,16 @@ func (cc *cronjobcontroller) sync(cronJobKey string) (*time.Duration, error) {
 	}
 	//sync cronjob
 	requeueAfter, updateStatus, syncErr := cc.syncCronJob(cronJob, jobsByCronJob)
-	if syncErr != nil {
-		klog.Errorf("Error syncing cronjob %s: %v", cronJobKey, syncErr)
-		return nil, syncErr
-	}
-
-	//update the cronjob status if needed
+	//update the cronjob status if needed, even if syncErr occurred after partial progress
 	if updateStatus {
 		if _, err := cc.vcClient.BatchV1alpha1().CronJobs(ns).UpdateStatus(context.TODO(), cronJob, metav1.UpdateOptions{}); err != nil {
 			klog.Errorf("Failed to update status for CronJob <%s>, err: %v", cronJobKey, err)
 			return nil, err
 		}
+	}
+	if syncErr != nil {
+		klog.Errorf("Error syncing cronjob %s: %v", cronJobKey, syncErr)
+		return nil, syncErr
 	}
 	return requeueAfter, nil
 }

@@ -362,10 +362,16 @@ func (cc *cronjobcontroller) processConcurrencyPolicy(cj *batchv1.CronJob) (bool
 			klog.V(4).Info("Replacing active job for CronJob", "cronjob", klog.KObj(cj))
 			cc.recorder.Eventf(cj, corev1.EventTypeWarning, "ReplaceConcurrent",
 				"Replacing active job for CronJob")
-			for _, activeJob := range cj.Status.Active {
+			activeJobs := append([]corev1.ObjectReference(nil), cj.Status.Active...)
+			for _, activeJob := range activeJobs {
 				klog.V(4).Info("Deleting job that was still running at next scheduled start time", "job", klog.KRef(activeJob.Namespace, activeJob.Name))
 				job, err := cc.jobClient.GetJobClient(cc.vcClient, activeJob.Namespace, activeJob.Name)
 				if err != nil {
+					if errors.IsNotFound(err) {
+						deleteFromActiveList(cj, activeJob.UID)
+						updateStatus = true
+						continue
+					}
 					cc.recorder.Eventf(cj, corev1.EventTypeWarning, "FailedGet", "Get job: %v", err)
 					return false, updateStatus, err
 				}

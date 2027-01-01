@@ -18,8 +18,15 @@ limitations under the License.
 package cronjob
 
 import (
+	"context"
+	"sync"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	vcclientset "volcano.sh/apis/pkg/client/clientset/versioned"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -418,4 +425,183 @@ type fakeQueue struct {
 func (f *fakeQueue) AddAfter(key string, delay time.Duration) {
 	f.delay = delay
 	f.key = key
+}
+
+type mapJobClient struct {
+	sync.Mutex
+	jobs    map[string]*batchv1.Job
+	deleted []string
+	failOn  string
+}
+
+func (m *mapJobClient) CreateJobClient(vcClient vcclientset.Interface, namespace string, job *batchv1.Job) (*batchv1.Job, error) {
+	return job, nil
+}
+
+func (m *mapJobClient) GetJobClient(vcClient vcclientset.Interface, namespace string, name string) (*batchv1.Job, error) {
+	m.Lock()
+	defer m.Unlock()
+	if job, ok := m.jobs[name]; ok {
+		return job, nil
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Group: "batch.volcano.sh", Resource: "jobs"}, name)
+}
+
+func (m *mapJobClient) DeleteJobClient(vcClient vcclientset.Interface, namespace string, name string) error {
+	m.Lock()
+	defer m.Unlock()
+	if m.failOn == name {
+		return apierrors.NewInternalError(context.DeadlineExceeded)
+	}
+	if _, ok := m.jobs[name]; !ok {
+		return apierrors.NewNotFound(schema.GroupResource{Group: "batch.volcano.sh", Resource: "jobs"}, name)
+	}
+	delete(m.jobs, name)
+	m.deleted = append(m.deleted, name)
+	return nil
+}
+
+func TestProcessConcurrencyPolicyReplaceMultipleActive(t *testing.T) {
+	controller, _ := setupTestController()
+	client := &mapJobClient{
+		jobs: map[string]*batchv1.Job{
+			"job-a": {ObjectMeta: metav1.ObjectMeta{Name: "job-a", Namespace: "default", UID: "uid-a"}},
+			"job-b": {ObjectMeta: metav1.ObjectMeta{Name: "job-b", Namespace: "default", UID: "uid-b"}},
+			"job-c": {ObjectMeta: metav1.ObjectMeta{Name: "job-c", Namespace: "default", UID: "uid-c"}},
+		},
+	}
+	controller.jobClient = client
+
+	cj := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "cj", Namespace: "default"},
+		Spec:       batchv1.CronJobSpec{ConcurrencyPolicy: batchv1.ReplaceConcurrent},
+		Status: batchv1.CronJobStatus{
+			Active: []corev1.ObjectReference{
+				{Name: "job-a", Namespace: "default", UID: "uid-a"},
+				{Name: "job-b", Namespace: "default", UID: "uid-b"},
+				{Name: "job-c", Namespace: "default", UID: "uid-c"},
+			},
+		},
+	}
+
+	requeueAfter, updateStatus, err := controller.processConcurrencyPolicy(cj)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if requeueAfter {
+		t.Errorf("expected requeueAfter=false, got true")
+	}
+	if !updateStatus {
+		t.Errorf("expected updateStatus=true, got false")
+	}
+	if len(cj.Status.Active) != 0 {
+		t.Errorf("expected 0 active jobs, got %d: %+v", len(cj.Status.Active), cj.Status.Active)
+	}
+	if len(client.deleted) != 3 {
+		t.Errorf("expected 3 deleted jobs, got %d: %v", len(client.deleted), client.deleted)
+	}
+}
+
+func TestProcessConcurrencyPolicyReplaceMissingJob(t *testing.T) {
+	controller, _ := setupTestController()
+	client := &mapJobClient{
+		jobs: map[string]*batchv1.Job{
+			"job-b": {ObjectMeta: metav1.ObjectMeta{Name: "job-b", Namespace: "default", UID: "uid-b"}},
+		},
+	}
+	controller.jobClient = client
+
+	cj := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "cj", Namespace: "default"},
+		Spec:       batchv1.CronJobSpec{ConcurrencyPolicy: batchv1.ReplaceConcurrent},
+		Status: batchv1.CronJobStatus{
+			Active: []corev1.ObjectReference{
+				{Name: "job-a", Namespace: "default", UID: "uid-a"},
+				{Name: "job-b", Namespace: "default", UID: "uid-b"},
+			},
+		},
+	}
+
+	requeueAfter, updateStatus, err := controller.processConcurrencyPolicy(cj)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if requeueAfter {
+		t.Errorf("expected requeueAfter=false, got true")
+	}
+	if !updateStatus {
+		t.Errorf("expected updateStatus=true, got false")
+	}
+	if len(cj.Status.Active) != 0 {
+		t.Errorf("expected 0 active jobs, got %d: %+v", len(cj.Status.Active), cj.Status.Active)
+	}
+	if len(client.deleted) != 1 || client.deleted[0] != "job-b" {
+		t.Errorf("expected [job-b] deleted, got %v", client.deleted)
+	}
+}
+
+func TestProcessCronJobPersistsStatusOnPartialReplaceError(t *testing.T) {
+	controller, _ := setupTestController()
+	controller.now = func() time.Time { return fiveMinutesAfterTen().Add(time.Minute) }
+
+	ownerRef := []metav1.OwnerReference{{
+		APIVersion: "batch.volcano.sh/v1alpha1",
+		Kind:       "CronJob",
+		Name:       "cj",
+		UID:        "cj-uid",
+		Controller: ptr.To(true),
+	}}
+	jobA := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job-a", Namespace: "default", UID: "uid-a", OwnerReferences: ownerRef}}
+	jobB := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job-b", Namespace: "default", UID: "uid-b", OwnerReferences: ownerRef}}
+	if err := controller.jobInformer.Informer().GetIndexer().Add(jobA); err != nil {
+		t.Fatalf("failed to add job-a: %v", err)
+	}
+	if err := controller.jobInformer.Informer().GetIndexer().Add(jobB); err != nil {
+		t.Fatalf("failed to add job-b: %v", err)
+	}
+
+	client := &mapJobClient{
+		jobs: map[string]*batchv1.Job{
+			"job-a": jobA,
+			"job-b": jobB,
+		},
+		failOn: "job-b",
+	}
+	controller.jobClient = client
+
+	cj := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "cj", Namespace: "default", UID: "cj-uid"},
+		Spec: batchv1.CronJobSpec{
+			Schedule:          "*/1 * * * *",
+			ConcurrencyPolicy: batchv1.ReplaceConcurrent,
+			JobTemplate:       batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{}},
+		},
+		Status: batchv1.CronJobStatus{
+			LastScheduleTime: &metav1.Time{Time: fiveMinutesAfterTen()},
+			Active: []corev1.ObjectReference{
+				{Name: "job-a", Namespace: "default", UID: "uid-a"},
+				{Name: "job-b", Namespace: "default", UID: "uid-b"},
+			},
+		},
+	}
+
+	if err := controller.cronJobInformer.Informer().GetIndexer().Add(cj); err != nil {
+		t.Fatalf("failed to add cronjob: %v", err)
+	}
+	if _, err := controller.vcClient.BatchV1alpha1().CronJobs("default").Create(context.Background(), cj, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("failed to create cronjob in fake client: %v", err)
+	}
+
+	_, err := controller.sync("default/cj")
+	if err == nil {
+		t.Fatalf("expected error from failing delete of job-b, got nil")
+	}
+
+	updated, getErr := controller.vcClient.BatchV1alpha1().CronJobs("default").Get(context.Background(), "cj", metav1.GetOptions{})
+	if getErr != nil {
+		t.Fatalf("failed to get updated cronjob: %v", getErr)
+	}
+	if len(updated.Status.Active) != 1 || updated.Status.Active[0].Name != "job-b" {
+		t.Errorf("expected status.active to be updated to [job-b], got %+v", updated.Status.Active)
+	}
 }
